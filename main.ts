@@ -1,10 +1,16 @@
-// Server-authoritative contest service. Secret from env CONTEST_SECRET if set,
+// Contest code service (simplified per Ray Dec 27, 2026: $1 stakes, any genre,
+// no tap-by-tap verification). Flow: POST /seed before game start (seed drives
+// game randomness), POST /code at game over with score/cap/duration/sparse input
+// snapshot. Combined seed+code rate limit: 1 request per 30s per IP.
+// Secret from env CONTEST_SECRET if set,
 // otherwise load-or-generate a random secret persisted in Deno KV (["contest-secret"]).
 // Secret is never returned by any endpoint and never leaves the server.
-// Client NEVER claims a score: server generates spot-the-odd rounds (answer withheld,
-// rendered as BMP image), client sends only tapped cell, server computes score and
-// issues timestamped HMAC code: D<day>-<YYYYMMDDHHMM UTC>-<sessionId8>-<8 char base32 HMAC>
-// HMAC input: day|score|timestampMinute|sessionId8. No /finish endpoint exists.
+// POST /code {day, score, cap, seedToken, durationMs, inputSnapshot} -> code
+// D<day>-<YYYYMMDDHHMM UTC>-<8 char base32 HMAC(secret, day|score|timestampMinute)>.
+// Seed token single-use, age 15s..15min; score <= human cap; snapshot bot checks.
+// Accepted risk: client claims score/snapshot, so determined caller can still mint
+// in-cap code; mitigations cap, seed age, snapshot, rate limit, winner recording.
+// Legacy /session + /answer (server-scored rounds) retained but unused by cron.
 const ENV_SECRET = Deno.env.get("CONTEST_SECRET") ?? "";
 let kvPromise: Promise<Deno.Kv> | null = null;
 function getKv(): Promise<Deno.Kv> {
@@ -124,6 +130,54 @@ async function nextRound(s: Session) {
   return { round: s.round + 1, rounds: ROUNDS, grid: s.grid, image, score: s.score };
 }
 
+
+// --- Seed + snapshot contest flow (Ray Dec 27, 2026 8:14 AM PST) ---
+const SEED_MIN_AGE_MS = 15000, SEED_MAX_AGE_MS = 15 * 60 * 1000, RATE30_MS = 30000;
+async function shaHex(msg: string) {
+  const d = await crypto.subtle.digest("SHA-256", enc.encode(msg));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+// 1 seed/code request per 30s per IP (KV-backed). Shared NAT caveat: players
+// behind one public IP share the limit; client retries once after retryAfter.
+async function rate30(ip: string): Promise<number> {
+  const kv = await getKv();
+  const key = ["rate30", (await shaHex(ip)).slice(0, 32)];
+  const now = Date.now();
+  const entry = await kv.get<number>(key);
+  const last = typeof entry.value === "number" ? entry.value : 0;
+  if (now - last < RATE30_MS) return Math.ceil((RATE30_MS - (now - last)) / 1000);
+  const res = await kv.atomic().check(entry).set(key, now, { expireIn: 120000 }).commit();
+  if (!res.ok) return 1; // lost race: treat as just-used
+  return 0;
+}
+type SeedRec = { day: number; seed: number; issuedAt: number; used: boolean };
+function validateSnapshot(snap: any, durationMs: number): string | null {
+  if (!snap || typeof snap !== "object") return "bad_snapshot";
+  const count = Number(snap.count), firstMs = Number(snap.firstMs), lastMs = Number(snap.lastMs);
+  const samples = snap.samples;
+  if (!Number.isInteger(count) || count < 5) return "too_few_inputs";
+  if (!Array.isArray(samples) || samples.length < 5 || samples.length > 30) return "bad_samples";
+  if (!(firstMs >= 0) || !(lastMs >= firstMs) || lastMs > durationMs + 1000) return "bad_snapshot_times";
+  let prev = -1; const intervals: number[] = [];
+  for (const sm of samples) {
+    const t = Number(sm?.t);
+    if (!Number.isFinite(t) || t < 0 || t > durationMs + 1000 || t <= prev) return "bad_sample_times";
+    if (prev >= 0) intervals.push(t - prev);
+    prev = t;
+    for (const axis of ["x", "y"]) {
+      if (sm[axis] !== undefined && !(Number(sm[axis]) >= 0 && Number(sm[axis]) <= 1)) return "bad_sample_pos";
+    }
+    if (sm.type !== undefined && typeof sm.type !== "string") return "bad_sample_type";
+  }
+  if (intervals.length >= 4) {
+    const mean = intervals.reduce((a, b) => a + b, 0) / intervals.length;
+    const sd = Math.sqrt(intervals.reduce((a, b) => a + (b - mean) ** 2, 0) / intervals.length);
+    // Perfectly uniform input timing = bot-like. Human event times jitter.
+    if (mean > 0 && sd / mean < 0.02 && Math.max(...intervals) - Math.min(...intervals) < 20) return "bot_like_uniform";
+  }
+  return null;
+}
+
 export async function handler(req: Request): Promise<Response> {
   const url = new URL(req.url);
   if (req.method === "OPTIONS") return new Response(null, { headers: cors });
@@ -133,8 +187,57 @@ export async function handler(req: Request): Promise<Response> {
   } catch {
     return json({ ok: false, error: "secret_not_configured" }, 500);
   }
-  if (url.pathname === "/health") return json({ ok: true, service: "contest-verify", mode: "server-authoritative", secretSource, time: new Date().toISOString() });
+  if (url.pathname === "/health") return json({ ok: true, service: "contest-verify", mode: "timestamp-score-seed", secretSource, time: new Date().toISOString() });
   const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+
+  if (req.method === "POST" && url.pathname === "/seed") {
+    const retryAfter = await rate30(ip);
+    if (retryAfter) return json({ ok: false, error: "rate_limited", retryAfter }, 429);
+    const body = await req.json().catch(() => ({}));
+    const day = Number(body.day);
+    if (!Number.isInteger(day) || day < 1 || day > 10000) return json({ ok: false, error: "bad_day" }, 400);
+    const seed = crypto.getRandomValues(new Uint32Array(1))[0];
+    const seedToken = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
+    const issuedAt = Date.now();
+    const kv = await getKv();
+    await kv.set(["seed", seedToken], { day, seed, issuedAt, used: false } as SeedRec, { expireIn: SEED_MAX_AGE_MS });
+    return json({ ok: true, day, seed, seedToken, issuedAt: new Date(issuedAt).toISOString() });
+  }
+
+  if (req.method === "POST" && url.pathname === "/code") {
+    const retryAfter = await rate30(ip);
+    if (retryAfter) return json({ ok: false, error: "rate_limited", retryAfter }, 429);
+    const body = await req.json().catch(() => ({}));
+    const day = Number(body.day), score = Number(body.score);
+    const cap = body.cap === undefined ? 100000 : Number(body.cap);
+    const durationMs = Number(body.durationMs);
+    if (!Number.isInteger(day) || day < 1 || day > 10000) return json({ ok: false, error: "bad_day" }, 400);
+    if (!Number.isInteger(cap) || cap < 0 || cap > 10000000) return json({ ok: false, error: "bad_cap" }, 400);
+    if (!Number.isInteger(score) || score < 0) return json({ ok: false, error: "bad_score" }, 400);
+    if (score > cap) return json({ ok: false, error: "over_cap", cap }, 422);
+    if (!Number.isFinite(durationMs) || durationMs < 15000 || durationMs > SEED_MAX_AGE_MS) {
+      return json({ ok: false, error: "bad_duration" }, 422);
+    }
+    const snapErr = validateSnapshot(body.inputSnapshot, durationMs);
+    if (snapErr) return json({ ok: false, error: snapErr }, 422);
+    const seedToken = String(body.seedToken || "");
+    if (!seedToken) return json({ ok: false, error: "bad_seed" }, 422);
+    const kv = await getKv();
+    const entry = await kv.get<SeedRec>(["seed", seedToken]);
+    const rec = entry.value;
+    if (!rec || rec.used || rec.day !== day) return json({ ok: false, error: "bad_or_used_seed" }, 422);
+    if (body.seed !== undefined && Number(body.seed) !== rec.seed) return json({ ok: false, error: "seed_mismatch" }, 422);
+    const age = Date.now() - rec.issuedAt;
+    if (age < SEED_MIN_AGE_MS) return json({ ok: false, error: "seed_too_young", retryAfter: Math.ceil((SEED_MIN_AGE_MS - age) / 1000) }, 422);
+    if (age > SEED_MAX_AGE_MS) return json({ ok: false, error: "seed_expired" }, 422);
+    // Single-use: atomically mark used before issuing code.
+    const remaining = Math.max(1000, rec.issuedAt + SEED_MAX_AGE_MS - Date.now());
+    const res = await kv.atomic().check(entry).set(["seed", seedToken], { ...rec, used: true }, { expireIn: remaining }).commit();
+    if (!res.ok) return json({ ok: false, error: "bad_or_used_seed" }, 422);
+    const now = new Date(), ts = minuteStamp(now);
+    const mac = base32FromHex(await hmacHex(secret, `${day}|${score}|${ts}`), 8);
+    return json({ ok: true, day, score, cap, code: `D${day}-${ts}-${mac}`, timestamp: now.toISOString() });
+  }
 
   if (req.method === "POST" && url.pathname === "/session") {
     if (rateLimited("s:" + ip, 30)) return json({ ok: false, error: "rate_limited" }, 429);
@@ -153,14 +256,19 @@ export async function handler(req: Request): Promise<Response> {
     if (rateLimited("v:" + ip, 120)) return json({ ok: false, error: "rate_limited" }, 429);
     const body = await req.json().catch(() => ({}));
     const day = Number(body.day), score = Number(body.score), code = String(body.code || "").trim().toUpperCase();
-    const m = code.match(/^D(\d+)-(\d{12})-([0-9A-F]{8})-([A-Z2-9]{8})$/);
-    if (!Number.isInteger(day) || !Number.isInteger(score) || score < 0 || score > ROUNDS * 150 || !m || Number(m[1]) !== day) {
+    if (!Number.isInteger(day) || day < 1 || !Number.isInteger(score) || score < 0 || score > 10000000) {
       return json({ ok: true, valid: false });
     }
-    const [, , ts, id8, mac] = m;
+    // New format D<day>-<ts>-<mac>; legacy D<day>-<ts>-<sessionId8>-<mac> also accepted.
+    const mNew = code.match(/^D(\d+)-(\d{12})-([A-Z2-9]{8})$/);
+    const mOld = code.match(/^D(\d+)-(\d{12})-([0-9A-F]{8})-([A-Z2-9]{8})$/);
+    const m = mNew || mOld;
+    if (!m || Number(m[1]) !== day) return json({ ok: true, valid: false });
+    const ts = m[2], mac = mNew ? m[3] : m[4];
     const mo = Number(ts.slice(4, 6)), dd = Number(ts.slice(6, 8)), hh = Number(ts.slice(8, 10)), mi = Number(ts.slice(10, 12));
     if (mo < 1 || mo > 12 || dd < 1 || dd > 31 || hh > 23 || mi > 59) return json({ ok: true, valid: false });
-    const expect = base32FromHex(await hmacHex(secret, `${day}|${score}|${ts}|${id8.toLowerCase()}`), 8);
+    const msg = mNew ? `${day}|${score}|${ts}` : `${day}|${score}|${ts}|${m[3].toLowerCase()}`;
+    const expect = base32FromHex(await hmacHex(secret, msg), 8);
     let diff = expect.length ^ mac.length;
     for (let i = 0; i < Math.min(expect.length, mac.length); i++) diff |= expect.charCodeAt(i) ^ mac.charCodeAt(i);
     return json({ ok: true, valid: diff === 0 });
